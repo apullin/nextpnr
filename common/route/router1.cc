@@ -17,6 +17,7 @@
  *
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <queue>
@@ -108,7 +109,12 @@ struct Router1
     dict<arc_key, pool<WireId>> arc_to_wires;
     pool<arc_key> queued_arcs;
 
-    std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> queue;
+    // Reuse heap storage across arcs instead of reallocating a priority_queue each time.
+    std::vector<QueuedWire> queue;
+    // Key visited-state directly by dense wire index to avoid per-arc hash maps in the A* loop.
+    std::vector<QueuedWire> visited_data;
+    std::vector<int> visited_stamp;
+    int visited_epoch = 0;
 
     dict<WireId, int> wireScores;
     dict<NetInfo *, int, hash_ptr_ops> netScores;
@@ -128,6 +134,59 @@ struct Router1
         tmg.with_clock_skew = true;
         tmg.setup();
         tmg.run();
+
+        int max_wire_index = -1;
+        for (auto wire : ctx->getWires())
+            max_wire_index = std::max(max_wire_index, wire.index);
+        visited_data.resize(max_wire_index + 1);
+        visited_stamp.assign(max_wire_index + 1, 0);
+        queue.reserve(1024);
+    }
+
+    void prepare_visited()
+    {
+        // Bump an epoch counter instead of clearing the whole visited array for every routed arc.
+        if (visited_epoch == INT_MAX) {
+            std::fill(visited_stamp.begin(), visited_stamp.end(), 0);
+            visited_epoch = 1;
+        } else {
+            ++visited_epoch;
+        }
+    }
+
+    bool visited_has(WireId wire) const
+    {
+        NPNR_ASSERT(wire != WireId());
+        NPNR_ASSERT(wire.index < int(visited_stamp.size()));
+        return visited_stamp[wire.index] == visited_epoch;
+    }
+
+    QueuedWire &visited_at(WireId wire)
+    {
+        NPNR_ASSERT(visited_has(wire));
+        return visited_data[wire.index];
+    }
+
+    void visited_set(const QueuedWire &qw)
+    {
+        NPNR_ASSERT(qw.wire != WireId());
+        NPNR_ASSERT(qw.wire.index < int(visited_stamp.size()));
+        visited_stamp[qw.wire.index] = visited_epoch;
+        visited_data[qw.wire.index] = qw;
+    }
+
+    void queue_push(const QueuedWire &qw)
+    {
+        queue.push_back(qw);
+        std::push_heap(queue.begin(), queue.end(), QueuedWire::Greater());
+    }
+
+    QueuedWire queue_pop()
+    {
+        std::pop_heap(queue.begin(), queue.end(), QueuedWire::Greater());
+        QueuedWire qw = queue.back();
+        queue.pop_back();
+        return qw;
     }
 
     void arc_queue_insert(const arc_key &arc, WireId src_wire, WireId dst_wire)
@@ -519,11 +578,9 @@ struct Router1
 
         // reset wire queue
 
-        if (!queue.empty()) {
-            std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> new_queue;
-            queue.swap(new_queue);
-        }
-        dict<WireId, QueuedWire> visited;
+        if (!queue.empty())
+            queue.clear();
+        prepare_visited();
 
         // A* main loop
 
@@ -545,13 +602,12 @@ struct Router1
             }
             qw.randtag = ctx->rng();
 
-            queue.push(qw);
-            visited[qw.wire] = qw;
+            queue_push(qw);
+            visited_set(qw);
         }
 
         while (visitCnt++ < maxVisitCnt && !queue.empty()) {
-            QueuedWire qw = queue.top();
-            queue.pop();
+            QueuedWire qw = queue_pop();
 
             for (auto pip : ctx->getPipsDownhill(qw.wire)) {
                 delay_t next_delay = qw.delay + ctx->getPipDelay(pip).maxDelay();
@@ -565,7 +621,8 @@ struct Router1
                 WireId conflictWireWire = WireId(), conflictPipWire = WireId();
                 NetInfo *conflictWireNet = nullptr, *conflictPipNet = nullptr;
 
-                if (net_info->wires.count(next_wire) && net_info->wires.at(next_wire).pip == pip) {
+                auto net_wire_it = net_info->wires.find(next_wire);
+                if (net_wire_it != net_info->wires.end() && net_wire_it->second.pip == pip) {
                     next_bonus += cfg.reuseBonus * (1.0 - crit);
                 } else {
                     if (!ctx->checkWireAvail(next_wire)) {
@@ -577,15 +634,17 @@ struct Router1
                             if (conflictWireNet == nullptr)
                                 continue;
                             else {
-                                if (conflictWireNet->wires.count(next_wire) &&
-                                    conflictWireNet->wires.at(next_wire).strength > STRENGTH_STRONG)
+                                auto conflict_wire_it = conflictWireNet->wires.find(next_wire);
+                                if (conflict_wire_it != conflictWireNet->wires.end() &&
+                                    conflict_wire_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         } else {
                             NetInfo *conflicting = ctx->getBoundWireNet(conflictWireWire);
                             if (conflicting != nullptr) {
-                                if (conflicting->wires.count(conflictWireWire) &&
-                                    conflicting->wires.at(conflictWireWire).strength > STRENGTH_STRONG)
+                                auto conflicting_it = conflicting->wires.find(conflictWireWire);
+                                if (conflicting_it != conflicting->wires.end() &&
+                                    conflicting_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         }
@@ -600,15 +659,17 @@ struct Router1
                             if (conflictPipNet == nullptr)
                                 continue;
                             else {
-                                if (conflictPipNet->wires.count(next_wire) &&
-                                    conflictPipNet->wires.at(next_wire).strength > STRENGTH_STRONG)
+                                auto conflict_pip_it = conflictPipNet->wires.find(next_wire);
+                                if (conflict_pip_it != conflictPipNet->wires.end() &&
+                                    conflict_pip_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         } else {
                             NetInfo *conflicting = ctx->getBoundWireNet(conflictPipWire);
                             if (conflicting != nullptr) {
-                                if (conflicting->wires.count(conflictPipWire) &&
-                                    conflicting->wires.at(conflictPipWire).strength > STRENGTH_STRONG)
+                                auto conflicting_it = conflicting->wires.find(conflictPipWire);
+                                if (conflicting_it != conflicting->wires.end() &&
+                                    conflicting_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         }
@@ -667,10 +728,10 @@ struct Router1
                 if ((best_score >= 0) && (next_score - next_bonus - cfg.estimatePrecision > best_score))
                     continue;
 
-                auto old_visited_it = visited.find(next_wire);
-                if (old_visited_it != visited.end()) {
-                    delay_t old_delay = old_visited_it->second.delay;
-                    delay_t old_score = old_delay + old_visited_it->second.penalty;
+                if (visited_has(next_wire)) {
+                    auto &old_visited = visited_at(next_wire);
+                    delay_t old_delay = old_visited.delay;
+                    delay_t old_score = old_delay + old_visited.penalty;
                     NPNR_ASSERT(old_score >= 0);
 
                     if (next_score + ctx->getDelayEpsilon() >= old_score)
@@ -681,7 +742,7 @@ struct Router1
                         log("Found better route to %s. Old vs new delay estimate: %.3f (%.3f) %.3f (%.3f)\n",
                             ctx->nameOfWire(next_wire),
                             ctx->getDelayNS(old_score),
-                            ctx->getDelayNS(old_visited_it->second.delay),
+                            ctx->getDelayNS(old_visited.delay),
                             ctx->getDelayNS(next_score),
                             ctx->getDelayNS(next_delay));
 #endif
@@ -712,8 +773,8 @@ struct Router1
                         ctx->getDelayNS(next_delay));
 #endif
 
-                visited[next_qw.wire] = next_qw;
-                queue.push(next_qw);
+                visited_set(next_qw);
+                queue_push(next_qw);
 
                 if (next_wire == dst_wire) {
                     maxVisitCnt = std::min(maxVisitCnt, 2 * visitCnt + (next_qw.penalty > 0 ? 100 : 0));
@@ -725,16 +786,16 @@ struct Router1
         if (ctx->debug)
             log("  total number of visited nodes: %d\n", visitCnt);
 
-        if (visited.count(dst_wire) == 0) {
+        if (!visited_has(dst_wire)) {
             if (ctx->debug)
                 log("  no route found for this arc\n");
             return false;
         }
 
         if (ctx->debug) {
-            log("  final route delay:   %8.2f\n", ctx->getDelayNS(visited[dst_wire].delay));
-            log("  final route penalty: %8.2f\n", ctx->getDelayNS(visited[dst_wire].penalty));
-            log("  final route bonus:   %8.2f\n", ctx->getDelayNS(visited[dst_wire].bonus));
+            log("  final route delay:   %8.2f\n", ctx->getDelayNS(visited_at(dst_wire).delay));
+            log("  final route penalty: %8.2f\n", ctx->getDelayNS(visited_at(dst_wire).penalty));
+            log("  final route bonus:   %8.2f\n", ctx->getDelayNS(visited_at(dst_wire).bonus));
         }
 
         // bind resulting route (and maybe unroute other nets)
@@ -745,7 +806,7 @@ struct Router1
         delay_t accumulated_path_delay = 0;
         delay_t last_path_delay_delta = 0;
         while (1) {
-            auto pip = visited[cursor].pip;
+            auto pip = visited_at(cursor).pip;
 
             if (ctx->debug) {
                 delay_t path_delay_delta = ctx->estimateDelay(cursor, dst_wire) - accumulated_path_delay;
@@ -850,11 +911,9 @@ struct Router1
 
         // reset wire queue
 
-        if (!queue.empty()) {
-            std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> new_queue;
-            queue.swap(new_queue);
-        }
-        dict<WireId, QueuedWire> visited;
+        if (!queue.empty())
+            queue.clear();
+        prepare_visited();
 
         // A* main loop
 
@@ -872,13 +931,12 @@ struct Router1
             qw.bonus = 0;
             qw.randtag = ctx->rng();
 
-            queue.push(qw);
-            visited[qw.wire] = qw;
+            queue_push(qw);
+            visited_set(qw);
         }
 
         while (visitCnt++ < maxVisitCnt && !queue.empty()) {
-            QueuedWire qw = queue.top();
-            queue.pop();
+            QueuedWire qw = queue_pop();
 
             for (auto pip : ctx->getPipsUphill(qw.wire)) {
                 delay_t next_delay = qw.delay + ctx->getPipDelay(pip).maxDelay();
@@ -892,8 +950,9 @@ struct Router1
                 WireId conflictWireWire = WireId(), conflictPipWire = WireId();
                 NetInfo *conflictWireNet = nullptr, *conflictPipNet = nullptr;
 
-                if (net_info->wires.count(qw.wire)) {
-                    if (net_info->wires.at(qw.wire).pip != pip)
+                auto net_wire_it = net_info->wires.find(qw.wire);
+                if (net_wire_it != net_info->wires.end()) {
+                    if (net_wire_it->second.pip != pip)
                         continue;
                     next_bonus += cfg.reuseBonus;
                 } else {
@@ -906,15 +965,17 @@ struct Router1
                             if (conflictWireNet == nullptr)
                                 continue;
                             else {
-                                if (conflictWireNet->wires.count(next_wire) &&
-                                    conflictWireNet->wires.at(next_wire).strength > STRENGTH_STRONG)
+                                auto conflict_wire_it = conflictWireNet->wires.find(next_wire);
+                                if (conflict_wire_it != conflictWireNet->wires.end() &&
+                                    conflict_wire_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         } else {
                             NetInfo *conflicting = ctx->getBoundWireNet(conflictWireWire);
                             if (conflicting != nullptr) {
-                                if (conflicting->wires.count(conflictWireWire) &&
-                                    conflicting->wires.at(conflictWireWire).strength > STRENGTH_STRONG)
+                                auto conflicting_it = conflicting->wires.find(conflictWireWire);
+                                if (conflicting_it != conflicting->wires.end() &&
+                                    conflicting_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         }
@@ -929,15 +990,17 @@ struct Router1
                             if (conflictPipNet == nullptr)
                                 continue;
                             else {
-                                if (conflictPipNet->wires.count(next_wire) &&
-                                    conflictPipNet->wires.at(next_wire).strength > STRENGTH_STRONG)
+                                auto conflict_pip_it = conflictPipNet->wires.find(next_wire);
+                                if (conflict_pip_it != conflictPipNet->wires.end() &&
+                                    conflict_pip_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         } else {
                             NetInfo *conflicting = ctx->getBoundWireNet(conflictPipWire);
                             if (conflicting != nullptr) {
-                                if (conflicting->wires.count(conflictPipWire) &&
-                                    conflicting->wires.at(conflictPipWire).strength > STRENGTH_STRONG)
+                                auto conflicting_it = conflicting->wires.find(conflictPipWire);
+                                if (conflicting_it != conflicting->wires.end() &&
+                                    conflicting_it->second.strength > STRENGTH_STRONG)
                                     continue;
                             }
                         }
@@ -996,8 +1059,7 @@ struct Router1
                 if ((best_score >= 0) && (next_score - next_bonus - cfg.estimatePrecision > best_score))
                     continue;
 
-                auto old_visited_it = visited.find(next_wire);
-                if (old_visited_it != visited.end()) {
+                if (visited_has(next_wire)) {
                     continue;
                 }
 
@@ -1009,8 +1071,8 @@ struct Router1
                 next_qw.bonus = next_bonus;
                 next_qw.randtag = ctx->rng();
 
-                visited[next_qw.wire] = next_qw;
-                queue.push(next_qw);
+                visited_set(next_qw);
+                queue_push(next_qw);
 
                 if (ctx->getWireConstantValue(next_wire) == net_info->constant_value) {
                     maxVisitCnt = std::min(maxVisitCnt, 2 * visitCnt + (next_qw.penalty > 0 ? 100 : 0));
@@ -1032,9 +1094,9 @@ struct Router1
         }
 
         if (ctx->debug) {
-            log("  final route delay:   %8.2f\n", ctx->getDelayNS(visited[dst_wire].delay));
-            log("  final route penalty: %8.2f\n", ctx->getDelayNS(visited[dst_wire].penalty));
-            log("  final route bonus:   %8.2f\n", ctx->getDelayNS(visited[dst_wire].bonus));
+            log("  final route delay:   %8.2f\n", ctx->getDelayNS(visited_at(dst_wire).delay));
+            log("  final route penalty: %8.2f\n", ctx->getDelayNS(visited_at(dst_wire).penalty));
+            log("  final route bonus:   %8.2f\n", ctx->getDelayNS(visited_at(dst_wire).bonus));
         }
 
         // bind resulting route (and maybe unroute other nets)
@@ -1055,7 +1117,7 @@ struct Router1
         arc_to_wires[arc].insert(cursor);
 
         while (1) {
-            auto pip = visited[cursor].pip;
+            auto pip = visited_at(cursor).pip;
 
             if (pip == PipId()) {
                 NPNR_ASSERT(cursor == dst_wire);
